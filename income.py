@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from itertools import accumulate
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -116,21 +118,79 @@ def window(today: date, days: int | None, earliest: date | None) -> tuple[date, 
     return today - timedelta(days=days - 1), today, days
 
 
-def _running(cur: Currency, first: date, n: int, xs: Sequence[Counted], of: str) -> tuple[Money, ...]:
-    per_day = [0] * n
-    for c in xs:
-        i = (c.day - first).days
-        if 0 <= i < n:
-            per_day[i] += (owners_of(c.payout) if of == "owners" else c.payout.revenue).amount
-    out, acc = [], 0
-    for v in per_day:
-        acc += v
-        out.append(Money(acc, cur))
-    return tuple(out)
+class _Period:
+    """Index each confirmed shift once. Store totals, never the source rows."""
 
+    def __init__(self, cur: Currency, first: date, days: int, rows: Sequence[Counted], *, detail: bool):
+        self.retained = [0] * days
+        self.gross = [0] * days
+        self.holders: dict[tuple[str, str], int] = defaultdict(int)
+        self.step = 7 if days >= WEEKLY_FROM else 1
+        self.chart: list[dict[str, int]] = [defaultdict(int) for _ in range(0, days, self.step)]
+        self.sites: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self.owners: dict[str, int] = defaultdict(int)
+        self.counts: dict[str, int] = defaultdict(int)
+        self.best: Record | None = None
+        self.cur = cur
+        self.first = first
+        for c in rows:
+            day = (c.day - first).days
+            if not 0 <= day < days:
+                raise ValueError("shift outside reporting window")
+            p = c.payout
+            amounts = (p.revenue, p.unallocated, p.studio_after_commissions,
+                       *(line.amount for line in p.lines), *(v for _, v in c.sites))
+            if any(m.currency != cur for m in amounts):
+                raise ValueError("currency mismatch")
+            if sum(v.amount for _, v in c.sites) != p.revenue.amount:
+                raise ValueError("site amounts do not reconcile to shift revenue")
 
-def _sum(cur: Currency, ms: Sequence[Money]) -> Money:
-    return Money(sum(m.amount for m in ms), cur)
+            retained = 0
+            for who, role, money in owners_lines(p):
+                retained += money.amount
+                self.holders[who, role] += money.amount
+            self.retained[day] += retained
+            self.gross[day] += p.revenue.amount
+            if not detail:
+                continue
+            self.chart[day // self.step][c.model] += retained
+            self.owners[c.model] += retained
+            self.counts[c.model] += 1
+            for site, value in c.sites:
+                self.sites[c.model][site] += value.amount
+            # Highest revenue, then most recent day, then smallest stable identifier.
+            b = self.best
+            if b is None or self._rank(p.revenue, c.day, c.model) < self._rank(b.revenue, b.day, b.model):
+                self.best = Record(c.day, c.model, p.revenue)
+
+    @staticmethod
+    def _rank(value: Money, day: date, model: str) -> tuple[int, int, str]:
+        return -value.amount, -day.toordinal(), model
+
+    def running(self, values: list[int]) -> tuple[Money, ...]:
+        return tuple(Money(x, self.cur) for x in accumulate(values))
+
+    def buckets(self) -> tuple[Bucket, ...]:
+        result = []
+        for i, breakdown in enumerate(self.chart):
+            a = i * self.step
+            z = min(a + self.step, len(self.gross))
+            result.append(Bucket(
+                self.first + timedelta(days=a), self.first + timedelta(days=z - 1),
+                Money(sum(self.retained[a:z]), self.cur), Money(sum(self.gross[a:z]), self.cur),
+                tuple((m, Money(v, self.cur)) for m, v in sorted(breakdown.items())),
+            ))
+        return tuple(result)
+
+    def models(self) -> tuple[ModelIncome, ...]:
+        result = []
+        for m, count in self.counts.items():
+            sites = sorted(self.sites[m].items(), key=lambda pair: (-pair[1], pair[0]))
+            result.append(ModelIncome(
+                m, Money(self.owners[m], self.cur), Money(sum(self.sites[m].values()), self.cur),
+                count, tuple((site, Money(v, self.cur)) for site, v in sites),
+            ))
+        return tuple(sorted(result, key=lambda x: (-x.revenue.amount, x.model)))
 
 
 def report(
@@ -142,91 +202,42 @@ def report(
     waiting: int,
     before: Sequence[Counted] | None,
 ) -> Income:
-    """Aggregate the counted shifts of the window (``now``) and of the window before it (``before``; None for all
-    time) into the screen's figures."""
+    """Compare adjacent windows. None means no baseline, an empty list means zero activity."""
+    if days is not None and (type(days) is not int or days <= 0):
+        raise ValueError("days must be a positive integer")
+    if type(waiting) is not int or waiting < 0:
+        raise ValueError("waiting must be a nonnegative integer")
+    if days is None and before is not None:
+        raise ValueError("all-time reports have no previous period")
     first, last, n = window(today, days, earliest)
-    step = 7 if n >= WEEKLY_FROM else 1
-    buckets: list[Bucket] = []
-    d = first
-    while d <= last:
-        e = min(d + timedelta(days=step - 1), last)
-        inside = [c for c in now if d <= c.day <= e]
-        per_model: dict[str, int] = {}
-        for c in inside:
-            per_model[c.model] = per_model.get(c.model, 0) + owners_of(c.payout).amount
-        buckets.append(
-            Bucket(
-                d,
-                e,
-                _sum(cur, [owners_of(c.payout) for c in inside]),
-                _sum(cur, [c.payout.revenue for c in inside]),
-                tuple((m, Money(v, cur)) for m, v in sorted(per_model.items())),
-            )
-        )
-        d = e + timedelta(days=1)
+    current = _Period(cur, first, n, now, detail=True)
+    prev = None
+    if before is not None:
+        prev = _Period(cur, first - timedelta(days=n), n, before, detail=False)
 
-    def holders_of(xs: Sequence[Counted]) -> dict[tuple[str, str], int]:
-        out: dict[tuple[str, str], int] = {}
-        for c in xs:
-            for who, role, m in owners_lines(c.payout):
-                out[(who, role)] = out.get((who, role), 0) + m.amount
-        return out
-
-    h_now = holders_of(now)
-    h_prev = holders_of(before) if before is not None else None
-    keys = sorted(set(h_now) | set(h_prev or {}), key=lambda k: (k[1] != "studio", k[1], k[0]))
+    keys = set(current.holders)
+    if prev:
+        keys.update(prev.holders)
     holders = []
-    for who, role in keys:
-        amount = Money(h_now.get((who, role), 0), cur)
-        prev = Money(h_prev.get((who, role), 0), cur) if h_prev is not None else None
-        holders.append(Holder(who, role, amount, prev, change(amount, prev)))
+    for who, role in sorted(keys, key=lambda k: (k[1] != STUDIO, k[1], k[0])):
+        value = Money(current.holders.get((who, role), 0), cur)
+        baseline = Money(prev.holders.get((who, role), 0), cur) if prev else None
+        holders.append(Holder(who, role, value, baseline, change(value, baseline)))
 
-    by_model: dict[str, list[Counted]] = {}
-    for c in now:
-        by_model.setdefault(c.model, []).append(c)
-    models = []
-    for m, xs in sorted(by_model.items()):
-        sites: dict[str, int] = {}
-        for c in xs:
-            for site, amount in c.sites:
-                sites[site] = sites.get(site, 0) + amount.amount
-        models.append(
-            ModelIncome(
-                m,
-                _sum(cur, [owners_of(c.payout) for c in xs]),
-                _sum(cur, [c.payout.revenue for c in xs]),
-                len(xs),
-                tuple((s, Money(v, cur)) for s, v in sorted(sites.items(), key=lambda kv: (-kv[1], kv[0]))),
-            )
-        )
-    models.sort(key=lambda x: (-x.revenue.amount, x.model))
-
-    best = max(now, key=lambda c: (c.payout.revenue.amount, c.day), default=None)
-    owners = _sum(cur, [owners_of(c.payout) for c in now])
+    owners = Money(sum(current.retained), cur)
+    previous = Money(sum(prev.retained), cur) if prev else None
     pace = (Decimal(owners.amount) * 365 / n).quantize(Decimal(1), rounding=ROUND_HALF_UP)
-    prev_first = first - timedelta(days=n)
-    prev_owners = _sum(cur, [owners_of(c.payout) for c in before]) if before is not None else None
     return Income(
-        first=first,
-        last=last,
-        days=n,
-        all_time=days is None,
-        owners=owners,
-        revenue=_sum(cur, [c.payout.revenue for c in now]),
-        prev_owners=prev_owners,
-        prev_revenue=_sum(cur, [c.payout.revenue for c in before]) if before is not None else None,
-        buckets=tuple(buckets),
-        running=_running(cur, first, n, now, "owners"),
-        prev_running=_running(cur, prev_first, n, before, "owners") if before is not None else None,
-        running_revenue=_running(cur, first, n, now, "revenue"),
-        prev_running_revenue=_running(cur, prev_first, n, before, "revenue") if before is not None else None,
-        holders=tuple(holders),
-        models=tuple(models),
-        shifts=len(now),
-        waiting=waiting,
-        record=Record(best.day, best.model, best.payout.revenue) if best else None,
-        pace_year=Money(int(pace), cur),
-        change_pct=change(owners, prev_owners),
-        gap=Money(abs(owners.amount - prev_owners.amount), cur) if prev_owners is not None else None,
-        ahead=prev_owners is None or owners.amount >= prev_owners.amount,
+        first=first, last=last, days=n, all_time=days is None,
+        owners=owners, revenue=Money(sum(current.gross), cur),
+        prev_owners=previous, prev_revenue=Money(sum(prev.gross), cur) if prev else None,
+        buckets=current.buckets(), running=current.running(current.retained),
+        prev_running=prev.running(prev.retained) if prev else None,
+        running_revenue=current.running(current.gross),
+        prev_running_revenue=prev.running(prev.gross) if prev else None,
+        holders=tuple(holders), models=current.models(), shifts=len(now), waiting=waiting,
+        record=current.best, pace_year=Money(int(pace), cur),
+        change_pct=change(owners, previous),
+        gap=Money(abs(owners.amount - previous.amount), cur) if previous else None,
+        ahead=previous is None or owners.amount >= previous.amount,
     )
